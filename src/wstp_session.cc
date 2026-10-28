@@ -5,6 +5,7 @@
 #include "wstp_expr.h"
 
 #include <chrono>
+#include <cerrno>
 #include <signal.h>
 #include <sys/types.h>
 #include <thread>
@@ -46,6 +47,9 @@ Napi::Object WstpSession::Init(Napi::Env env, Napi::Object exports) {
         InstanceMethod<&WstpSession::CloseAllDialogs>  ("closeAllDialogs"),
         InstanceMethod<&WstpSession::CreateSubsession>("createSubsession"),
         InstanceMethod<&WstpSession::Close>           ("close"),
+        InstanceMethod<&WstpSession::BeginClose>      ("beginClose"),
+        InstanceMethod<&WstpSession::Terminate>       ("terminate"),
+        InstanceAccessor<&WstpSession::CanClose>      ("canClose"),
         InstanceMethod<&WstpSession::RegisterDynamic>     ("registerDynamic"),
         InstanceMethod<&WstpSession::UnregisterDynamic>   ("unregisterDynamic"),
         InstanceMethod<&WstpSession::ClearDynamicRegistry>("clearDynamicRegistry"),
@@ -186,6 +190,20 @@ WstpSession::WstpSession(const Napi::CallbackInfo& info)
 
     open_ = true;
     abortFlag_.store(false);
+    // SharedMemory can keep WSNextPacket blocked even after the peer process
+    // is killed. Install cancellation before handing the link to any worker.
+    // beginClose only flips an atomic; the reader itself leaves WSTP on yield.
+    WSSetUserData(lp_, this, nullptr);
+    closeYielder_ = WSCreateYieldFunction(wsEnv_, &WstpSession::YieldOnClose, nullptr);
+    if (!closeYielder_ || !WSSetYieldFunction(lp_, closeYielder_)) {
+        CleanUp();
+        Napi::Error::New(env, "Could not install WSTP shutdown cancellation").ThrowAsJavaScriptException();
+    }
+}
+
+int WOLFBOOK_WSTP_CALLBACK WstpSession::YieldOnClose(WSLINK lp, WSYieldParameters) {
+    auto* self = static_cast<WstpSession*>(WSUserData(lp, nullptr));
+    return self && !self->open_.load(std::memory_order_relaxed) ? 1 : 0;
 }
 
 WstpSession::~WstpSession() { CleanUp(); }
@@ -281,6 +299,7 @@ Napi::Value WstpSession::Evaluate(const Napi::CallbackInfo& info) {
 // MaybeStartNext — pop the front of the queue and launch it.
 // ---------------------------------------------------------------------------
 void WstpSession::MaybeStartNext() {
+    if (!open_.load()) return; // Closing sessions must never dispatch queued work.
     bool expected = false;
     if (!busy_.compare_exchange_strong(expected, true)) {
         DiagLog("[Session] MaybeStartNext: busy CAS failed");
@@ -345,6 +364,7 @@ void WstpSession::MaybeStartNext() {
     // corrupts the next evaluation's WSTP stream.
     dynLastEval_ = std::chrono::steady_clock::now();
     workerReadingLink_.store(true, std::memory_order_release);
+    Ref(); // All worker callbacks retain `this`, including after close/GC.
     auto* worker = new EvaluateWorker(
         std::move(item.deferred),
         lp_,
@@ -352,7 +372,7 @@ void WstpSession::MaybeStartNext() {
         std::move(item.opts),
         abortFlag_,
         workerReadingLink_,
-        [this]() { evalActive_.store(false); PromoteAutoToWhenIdle(); SetActivity(ks_, Activity::Idle, "EvalWorker:done"); SetAbort(ks_, AbortState::None, "EvalWorker:done"); busy_.store(false); MaybeStartNext(); },
+        [this]() { evalActive_.store(false); PromoteAutoToWhenIdle(); SetActivity(ks_, Activity::Idle, "EvalWorker:done"); SetAbort(ks_, AbortState::None, "EvalWorker:done"); busy_.store(false); MaybeStartNext(); Unref(); },
         nextLine_.fetch_add(1),
         evalInteractive
     );
@@ -437,9 +457,10 @@ void WstpSession::StartSubIdleWorker(QueuedSubIdle item) {
     };
 
     workerReadingLink_.store(true, std::memory_order_release);
+    Ref();
     (new SubIdleWorker(std::move(item.deferred), lp_, std::move(item.expr),
                        workerReadingLink_, menuPktPending_,
-                       [this]() { PromoteAutoToWhenIdle(); SetActivity(ks_, Activity::Idle, "SubIdleWorker:done"); busy_.store(false); MaybeStartNext(); }))->Queue();
+                       [this]() { PromoteAutoToWhenIdle(); SetActivity(ks_, Activity::Idle, "SubIdleWorker:done"); busy_.store(false); MaybeStartNext(); Unref(); }))->Queue();
 }
 
 // ---------------------------------------------------------------------------
@@ -536,6 +557,7 @@ void WstpSession::StartWhenIdleWorker(QueuedWhenIdle item) {
     };
 
     workerReadingLink_.store(true, std::memory_order_release);
+    Ref();
     (new WhenIdleWorker(std::move(item.deferred), lp_,
                         std::move(item.expr),
                         workerReadingLink_, menuPktPending_,
@@ -547,6 +569,7 @@ void WstpSession::StartWhenIdleWorker(QueuedWhenIdle item) {
                             DiagLog("[when-idle] whenIdleQ=" + std::to_string(whenIdleQueue_.size()) +
                                     " queue=" + std::to_string(queue_.size()));
                             MaybeStartNext();
+                            Unref();
                         }))->Queue();
 }
 
@@ -651,8 +674,10 @@ Napi::Value WstpSession::SubAuto(const Napi::CallbackInfo& info) {
                 auto* self = static_cast<WstpSession*>(cbInfo.Data());
                 self->DrainAutoResults(cbInfo.Env());
             }, "autoResolver", this);
+        Ref(); // Queued resolver callbacks also carry this session's pointer.
         autoResolverTsfn_ = Napi::ThreadSafeFunction::New(
-            env, resolver, "subAutoResolver", 0, 1);
+            env, resolver, "subAutoResolver", 0, 1, this,
+            [](Napi::Env, WstpSession* self) { self->Unref(); });
         autoResolverTsfn_.Unref(env);
         autoTsfnActive_.store(true);
     }
@@ -1037,8 +1062,35 @@ Napi::Value WstpSession::CreateSubsession(const Napi::CallbackInfo& info) {
 // close()
 // ---------------------------------------------------------------------------
 Napi::Value WstpSession::Close(const Napi::CallbackInfo& info) {
+    open_.store(false);
+    dynIntervalMs_.store(0);
+    if (workerReadingLink_.load() || busy_.load()) return Napi::Boolean::New(info.Env(), false);
     CleanUp();
+    return Napi::Boolean::New(info.Env(), true);
+}
+
+Napi::Value WstpSession::BeginClose(const Napi::CallbackInfo& info) {
+    // Atomic flags only: never touch a WSTP link another thread may be using.
+    open_.store(false);
+    dynIntervalMs_.store(0);
     return info.Env().Undefined();
+}
+
+Napi::Value WstpSession::Terminate(const Napi::CallbackInfo& info) {
+    open_.store(false);
+    dynIntervalMs_.store(0);
+    if (kernelPid_ <= 0) return Napi::Boolean::New(info.Env(), false);
+    if (!kernelKilled_) {
+        if (kill(kernelPid_, SIGKILL) != 0 && errno != ESRCH)
+            return Napi::Boolean::New(info.Env(), false);
+        kernelKilled_ = true;
+    }
+    return Napi::Boolean::New(info.Env(), true);
+}
+
+Napi::Value WstpSession::CanClose(const Napi::CallbackInfo& info) {
+    // busy_ remains set until completion callbacks/TSFNs have drained too.
+    return Napi::Boolean::New(info.Env(), !workerReadingLink_.load() && !busy_.load());
 }
 
 // Accessors
@@ -1188,14 +1240,23 @@ void WstpSession::StartDynTimer() {
         }
         dynTimerRunning_.store(false);
     });
-    dynTimerThread_.detach();
+    // The thread captures this and the WSTP link. Keep it joinable so CleanUp
+    // can stop it before either is destroyed (including a GC finalizer).
 }
 
 // ---------------------------------------------------------------------------
 // CleanUp
 // ---------------------------------------------------------------------------
 void WstpSession::CleanUp() {
+    open_ = false;
     dynIntervalMs_.store(0);
+    // Worker Ref()/Unref() pairs keep GC away until completion. Explicit close
+    // is retryable: freeing lp_/wsEnv_ while a worker still reads them crashes
+    // the entire Node/Electron host, including every other kernel in it.
+    if (workerReadingLink_.load() || busy_.load()) return;
+    // Stop and join BEFORE clearing queues, releasing TSFNs or closing lp_.
+    // A detached sleeping timer used to wake up on freed session memory.
+    if (dynTimerThread_.joinable()) dynTimerThread_.join();
     dynTimerRunning_.store(false);
     linkDead_.store(false);
 
@@ -1215,6 +1276,23 @@ void WstpSession::CleanUp() {
 
     {
         std::lock_guard<std::mutex> lk(queueMutex_);
+        while (!queue_.empty()) {
+            auto& q = queue_.front();
+            q.deferred.Reject(Napi::Error::New(q.deferred.Env(), "Session is closed").Value());
+            auto& o = q.opts;
+            if (o.hasOnPrint) o.onPrint.Release();
+            if (o.hasOnMessage) o.onMessage.Release();
+            if (o.hasOnDialogBegin) o.onDialogBegin.Release();
+            if (o.hasOnDialogPrint) o.onDialogPrint.Release();
+            if (o.hasOnDialogEnd) o.onDialogEnd.Release();
+            if (o.ctx) o.ctx->done(); // Cancelled before any worker owned this latch.
+            queue_.pop();
+        }
+        while (!subIdleQueue_.empty()) {
+            auto& q = subIdleQueue_.front();
+            q.deferred.Reject(Napi::Error::New(q.deferred.Env(), "Session is closed").Value());
+            subIdleQueue_.pop();
+        }
         while (!whenIdleQueue_.empty()) {
             auto& wi = whenIdleQueue_.front();
             wi.deferred.Reject(
@@ -1223,32 +1301,10 @@ void WstpSession::CleanUp() {
         }
     }
 
-    open_ = false;
-    if (workerReadingLink_.load(std::memory_order_acquire) && lp_) {
-        abortFlag_.store(true);
-        SetAbort(ks_, AbortState::Aborting, "CleanUp");
-        FlushDialogQueueWithError("session closed");
-        dialogOpen_.store(false);
-        WSPutMessage(lp_, WSAbortMessage);
-        auto deadline =
-            std::chrono::steady_clock::now() + std::chrono::seconds(2);
-        while (workerReadingLink_.load(std::memory_order_acquire) &&
-               std::chrono::steady_clock::now() < deadline)
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        if (workerReadingLink_.load(std::memory_order_acquire) &&
-            kernelPid_ > 0 && !kernelKilled_) {
-            kernelKilled_ = true;
-            kill(kernelPid_, SIGKILL);
-            DiagLog("[CleanUp] SIGKILL pid " + std::to_string(kernelPid_) +
-                    " — worker still reading after 2s");
-            deadline = std::chrono::steady_clock::now() +
-                       std::chrono::seconds(2);
-            while (workerReadingLink_.load(std::memory_order_acquire) &&
-                   std::chrono::steady_clock::now() < deadline)
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        }
-    }
+    FlushDialogQueueWithError("session closed");
+    dialogOpen_.store(false);
     if (lp_)    { WSClose(lp_);           lp_    = nullptr; }
+    if (closeYielder_) { WSDestroyYieldFunction(closeYielder_); closeYielder_ = nullptr; }
     if (wsEnv_) { WSDeinitialize(wsEnv_); wsEnv_ = nullptr; }
     if (kernelPid_ > 0 && !kernelKilled_) { kernelKilled_ = true; kill(kernelPid_, SIGTERM); }
 }

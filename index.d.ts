@@ -309,10 +309,19 @@ export class WstpSession {
     createSubsession(kernelPath?: string): WstpSession;
 
     /**
-     * Send Quit[] to the kernel, close the link, and release all resources.
-     * Subsequent calls to evaluate() will reject immediately.
+     * Stop accepting work and close an idle session. Returns false while a
+     * native reader or its completion callbacks are active; the link is retained.
+     * For isolated shutdown, beginClose(), verify the owned PID, terminate(),
+     * await canClose, then close(). Never free a busy native session.
      */
-    close(): void;
+    close(): boolean;
+
+    /** Stop accepting/dispatching new work without touching WSTP. */
+    beginClose(): void;
+    /** Force-terminate only this session's kernel process; never closes WSTP. */
+    terminate(): boolean;
+    /** True only once native readers AND completion callbacks have drained. */
+    readonly canClose: boolean;
 
     /** True while the link is open and the kernel is running. */
     readonly isOpen: boolean;

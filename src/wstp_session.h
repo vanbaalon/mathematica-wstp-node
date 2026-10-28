@@ -24,6 +24,12 @@
 #include <unordered_map>
 #include <vector>
 
+#ifdef _WIN32
+#define WOLFBOOK_WSTP_CALLBACK __stdcall
+#else
+#define WOLFBOOK_WSTP_CALLBACK
+#endif
+
 // ===========================================================================
 // WstpSession  —  JS class:  new WstpSession(kernelPath?)
 // ===========================================================================
@@ -45,6 +51,9 @@ public:
     Napi::Value CloseAllDialogs  (const Napi::CallbackInfo& info);
     Napi::Value CreateSubsession (const Napi::CallbackInfo& info);
     Napi::Value Close            (const Napi::CallbackInfo& info);
+    Napi::Value BeginClose       (const Napi::CallbackInfo& info);
+    Napi::Value Terminate        (const Napi::CallbackInfo& info);
+    Napi::Value CanClose         (const Napi::CallbackInfo& info);
     Napi::Value RegisterDynamic      (const Napi::CallbackInfo& info);
     Napi::Value UnregisterDynamic    (const Napi::CallbackInfo& info);
     Napi::Value ClearDynamicRegistry (const Napi::CallbackInfo& info);
@@ -98,13 +107,16 @@ private:
 
     static bool WarmUpOutputRouting(WSLINK lp);
     static pid_t FetchKernelPid(WSLINK lp);
+    static int WOLFBOOK_WSTP_CALLBACK YieldOnClose(WSLINK lp, WSYieldParameters);
 
     // -----------------------------------------------------------------------
     // Data members
     // -----------------------------------------------------------------------
     WSEnvironment               wsEnv_;
     WSLINK                      lp_;
-    bool                        open_;
+    WSYieldFunctionObject       closeYielder_ = nullptr;
+    // Read by the Dynamic timer and written by main-thread cleanup.
+    std::atomic<bool>           open_{false};
     bool                        interactiveMode_ = false;
     pid_t                       kernelPid_    = 0;
     bool                        kernelKilled_ = false;
