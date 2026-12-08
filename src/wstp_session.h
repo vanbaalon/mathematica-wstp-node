@@ -53,6 +53,8 @@ public:
     Napi::Value Close            (const Napi::CallbackInfo& info);
     Napi::Value BeginClose       (const Napi::CallbackInfo& info);
     Napi::Value Terminate        (const Napi::CallbackInfo& info);
+    // activate(timeoutMs) → Promise<{pid}>: deferred launch off the JS thread.
+    Napi::Value Activate(const Napi::CallbackInfo& info);
     Napi::Value CanClose         (const Napi::CallbackInfo& info);
     Napi::Value RegisterDynamic      (const Napi::CallbackInfo& info);
     Napi::Value UnregisterDynamic    (const Napi::CallbackInfo& info);
@@ -108,6 +110,9 @@ private:
     static bool WarmUpOutputRouting(WSLINK lp);
     static pid_t FetchKernelPid(WSLINK lp);
     static int WOLFBOOK_WSTP_CALLBACK YieldOnClose(WSLINK lp, WSYieldParameters);
+    static int WOLFBOOK_WSTP_CALLBACK YieldOnActivate(WSLINK lp, WSYieldParameters);
+    static int64_t SteadyNowNs();
+    std::string LaunchAndActivate();
 
     // -----------------------------------------------------------------------
     // Data members
@@ -115,6 +120,15 @@ private:
     WSEnvironment               wsEnv_;
     WSLINK                      lp_;
     WSYieldFunctionObject       closeYielder_ = nullptr;
+    // Deferred activation (opts.deferActivate + activate()).
+    std::string                 kernelPath_;
+    std::string                 launchLinkName_;
+    WSYieldFunctionObject       activateYielder_ = nullptr;
+    std::atomic<bool>           activateCancel_{false};
+    std::atomic<bool>           activating_{false};
+    std::atomic<int64_t>        activateDeadlineNs_{0};
+    int                         activateTimeoutMs_ = 0;
+    bool                        activateTimedOut_ = false;
     // Read by the Dynamic timer and written by main-thread cleanup.
     std::atomic<bool>           open_{false};
     bool                        interactiveMode_ = false;

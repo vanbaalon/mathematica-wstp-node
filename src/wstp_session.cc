@@ -49,6 +49,7 @@ Napi::Object WstpSession::Init(Napi::Env env, Napi::Object exports) {
         InstanceMethod<&WstpSession::Close>           ("close"),
         InstanceMethod<&WstpSession::BeginClose>      ("beginClose"),
         InstanceMethod<&WstpSession::Terminate>       ("terminate"),
+        InstanceMethod<&WstpSession::Activate>        ("activate"),
         InstanceAccessor<&WstpSession::CanClose>      ("canClose"),
         InstanceMethod<&WstpSession::RegisterDynamic>     ("registerDynamic"),
         InstanceMethod<&WstpSession::UnregisterDynamic>   ("unregisterDynamic"),
@@ -82,6 +83,7 @@ WstpSession::WstpSession(const Napi::CallbackInfo& info)
     Napi::Env env = info.Env();
 
     std::string kernelPath = kDefaultKernel;
+    bool deferActivate = false;
     if (info.Length() > 0 && info[0].IsString())
         kernelPath = info[0].As<Napi::String>().Utf8Value();
 
@@ -91,15 +93,38 @@ WstpSession::WstpSession(const Napi::CallbackInfo& info)
         auto o = info[optsIdx].As<Napi::Object>();
         if (o.Has("interactive") && o.Get("interactive").IsBoolean())
             interactiveMode_ = o.Get("interactive").As<Napi::Boolean>().Value();
+        if (o.Has("deferActivate") && o.Get("deferActivate").IsBoolean())
+            deferActivate = o.Get("deferActivate").As<Napi::Boolean>().Value();
     }
 
+    // Deferred launch (opts.deferActivate): activate() runs it off the JS thread.
+    kernelPath_ = kernelPath;
+    if (deferActivate) return;
+    std::string launchErr = LaunchAndActivate();
+    if (!launchErr.empty()) Napi::Error::New(env, launchErr).ThrowAsJavaScriptException();
+}
+
+int64_t WstpSession::SteadyNowNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+int WOLFBOOK_WSTP_CALLBACK WstpSession::YieldOnActivate(WSLINK lp, WSYieldParameters) {
+    auto* self = static_cast<WstpSession*>(WSUserData(lp, nullptr));
+    if (!self) return 0;
+    if (self->activateCancel_.load(std::memory_order_relaxed)) return 1;
+    const int64_t dl = self->activateDeadlineNs_.load(std::memory_order_relaxed);
+    return (dl > 0 && SteadyNowNs() >= dl) ? 1 : 0;
+}
+
+// Launch the kernel and bring the link up. Touches no JS state: it runs either
+// in the constructor (legacy, synchronous) or on a worker thread (activate()).
+std::string WstpSession::LaunchAndActivate() {
+    const std::string kernelPath = kernelPath_;
     WSEnvironmentParameter params = WSNewParameters(WSREVISION, WSAPIREVISION);
     wsEnv_ = WSInitialize(params);
     WSReleaseParameters(params);
-    if (!wsEnv_) {
-        Napi::Error::New(env, "WSInitialize failed").ThrowAsJavaScriptException();
-        return;
-    }
+    if (!wsEnv_) return "WSInitialize failed";
 
     std::string linkName = "\"" + kernelPath + "\" -wstp";
     const char* argv[] = { "wstp", "-linkname", linkName.c_str(),
@@ -121,17 +146,34 @@ WstpSession::WstpSession(const Napi::CallbackInfo& info)
         if (!lp_ || err != WSEOK) {
             std::string msg = "WSOpenArgcArgv failed (code " + std::to_string(err) + ")";
             WSDeinitialize(wsEnv_); wsEnv_ = nullptr;
-            Napi::Error::New(env, msg).ThrowAsJavaScriptException();
-            return;
+            return msg;
         }
 
+        // Activation waits for the launched kernel to connect. A kernel that never
+        // does (licence seat, licence-server lookup, activation dialog) used to block
+        // here forever — on the JS thread, freezing the whole extension host. The
+        // yield function backs WSActivate out at the deadline or on cancel.
+        {
+            const char* ln = WSLinkName(lp_);
+            launchLinkName_ = ln ? ln : "";
+            if (ln) WSReleaseLinkName(lp_, ln);
+        }
+        WSSetUserData(lp_, this, nullptr);
+        if (!activateYielder_) activateYielder_ = WSCreateYieldFunction(wsEnv_, &WstpSession::YieldOnActivate, nullptr);
+        if (activateYielder_) WSSetYieldFunction(lp_, activateYielder_);
         if (!WSActivate(lp_)) {
+            const bool cancelled = activateCancel_.load();
+            const bool timedOut  = !cancelled && activateDeadlineNs_.load() > 0 && SteadyNowNs() >= activateDeadlineNs_.load();
             const char* m = WSErrorMessage(lp_);
-            std::string s = std::string("WSActivate failed: ") + (m ? m : "?");
+            std::string s = timedOut
+                ? "WSActivate timed out after " + std::to_string(activateTimeoutMs_) + " ms: the kernel never connected"
+                : cancelled ? std::string("WSActivate cancelled")
+                : std::string("WSActivate failed: ") + (m ? m : "?");
             WSClose(lp_); lp_ = nullptr;
+            if (activateYielder_) { WSDestroyYieldFunction(activateYielder_); activateYielder_ = nullptr; }
             WSDeinitialize(wsEnv_); wsEnv_ = nullptr;
-            Napi::Error::New(env, s).ThrowAsJavaScriptException();
-            return;
+            activateTimedOut_ = timedOut;
+            return s;
         }
         // Startup drain: the kernel may send CALLPKT (FrontEnd function calls)
         // immediately after activation.  If we don't respond, the kernel stalls
@@ -196,9 +238,71 @@ WstpSession::WstpSession(const Napi::CallbackInfo& info)
     WSSetUserData(lp_, this, nullptr);
     closeYielder_ = WSCreateYieldFunction(wsEnv_, &WstpSession::YieldOnClose, nullptr);
     if (!closeYielder_ || !WSSetYieldFunction(lp_, closeYielder_)) {
-        CleanUp();
-        Napi::Error::New(env, "Could not install WSTP shutdown cancellation").ThrowAsJavaScriptException();
+        open_ = false;
+        if (kernelPid_ > 0 && !kernelKilled_) { kernelKilled_ = true; kill(kernelPid_, SIGKILL); }
+        WSClose(lp_); lp_ = nullptr;
+        if (closeYielder_) { WSDestroyYieldFunction(closeYielder_); closeYielder_ = nullptr; }
+        if (activateYielder_) { WSDestroyYieldFunction(activateYielder_); activateYielder_ = nullptr; }
+        WSDeinitialize(wsEnv_); wsEnv_ = nullptr;
+        return "Could not install WSTP shutdown cancellation";
     }
+    if (activateYielder_) { WSDestroyYieldFunction(activateYielder_); activateYielder_ = nullptr; }
+    return "";
+}
+
+
+// ---------------------------------------------------------------------------
+// activate(timeoutMs?) → Promise<{ pid }>
+// Launch + WSActivate on a libuv worker thread. A kernel that never connects is
+// abandoned at the deadline (WSActivate backs out via YieldOnActivate) instead of
+// blocking the JS thread — and with it every other kernel in the window.
+// Rejection carries { timedOut, launchLinkName } so the caller can reap the
+// orphaned kernel process by its link name.
+// ---------------------------------------------------------------------------
+Napi::Value WstpSession::Activate(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    auto deferred = Napi::Promise::Deferred::New(env);
+    if (open_.load() || activating_.load() || lp_ || wsEnv_) {
+        deferred.Reject(Napi::Error::New(env, "Session is already activated or activating").Value());
+        return deferred.Promise();
+    }
+    int timeoutMs = 0;
+    if (info.Length() > 0 && info[0].IsNumber()) timeoutMs = info[0].As<Napi::Number>().Int32Value();
+    if (timeoutMs < 0) timeoutMs = 0;
+    activateTimeoutMs_ = timeoutMs;
+    activateTimedOut_ = false;
+    activateCancel_.store(false);
+    activateDeadlineNs_.store(timeoutMs > 0 ? SteadyNowNs() + static_cast<int64_t>(timeoutMs) * 1000000LL : 0);
+    activating_.store(true);
+    workerReadingLink_.store(true);   // close()/CleanUp() must not free the link meanwhile
+
+    struct ActivateWorker : public Napi::AsyncWorker {
+        WstpSession* self; Napi::Promise::Deferred d; std::string err;
+        ActivateWorker(Napi::Env e, WstpSession* s, Napi::Promise::Deferred def)
+            : Napi::AsyncWorker(e), self(s), d(def) {}
+        void Execute() override { err = self->LaunchAndActivate(); }
+        void Finish() {
+            self->workerReadingLink_.store(false);
+            self->activating_.store(false);
+            self->activateDeadlineNs_.store(0);
+            if (err.empty()) {
+                auto o = Napi::Object::New(Env());
+                o.Set("pid", Napi::Number::New(Env(), static_cast<double>(self->kernelPid_)));
+                d.Resolve(o);
+            } else {
+                auto e = Napi::Error::New(Env(), err);
+                e.Set("timedOut", Napi::Boolean::New(Env(), self->activateTimedOut_));
+                e.Set("launchLinkName", Napi::String::New(Env(), self->launchLinkName_));
+                d.Reject(e.Value());
+            }
+            self->Unref();
+        }
+        void OnOK() override { Finish(); }
+        void OnError(const Napi::Error&) override { Finish(); }
+    };
+    Ref();   // keep the session alive while the worker uses it
+    (new ActivateWorker(env, this, deferred))->Queue();
+    return deferred.Promise();
 }
 
 int WOLFBOOK_WSTP_CALLBACK WstpSession::YieldOnClose(WSLINK lp, WSYieldParameters) {
@@ -1062,6 +1166,8 @@ Napi::Value WstpSession::CreateSubsession(const Napi::CallbackInfo& info) {
 // close()
 // ---------------------------------------------------------------------------
 Napi::Value WstpSession::Close(const Napi::CallbackInfo& info) {
+    activateCancel_.store(true);
+    if (activating_.load()) return Napi::Boolean::New(info.Env(), false);   // retry once activate() settles
     open_.store(false);
     dynIntervalMs_.store(0);
     if (workerReadingLink_.load() || busy_.load()) return Napi::Boolean::New(info.Env(), false);
@@ -1071,6 +1177,7 @@ Napi::Value WstpSession::Close(const Napi::CallbackInfo& info) {
 
 Napi::Value WstpSession::BeginClose(const Napi::CallbackInfo& info) {
     // Atomic flags only: never touch a WSTP link another thread may be using.
+    activateCancel_.store(true);
     open_.store(false);
     dynIntervalMs_.store(0);
     return info.Env().Undefined();
@@ -1305,6 +1412,7 @@ void WstpSession::CleanUp() {
     dialogOpen_.store(false);
     if (lp_)    { WSClose(lp_);           lp_    = nullptr; }
     if (closeYielder_) { WSDestroyYieldFunction(closeYielder_); closeYielder_ = nullptr; }
+    if (activateYielder_) { WSDestroyYieldFunction(activateYielder_); activateYielder_ = nullptr; }
     if (wsEnv_) { WSDeinitialize(wsEnv_); wsEnv_ = nullptr; }
     if (kernelPid_ > 0 && !kernelKilled_) { kernelKilled_ = true; kill(kernelPid_, SIGTERM); }
 }

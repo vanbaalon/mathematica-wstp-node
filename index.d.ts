@@ -117,6 +117,13 @@ export interface SubWhenIdleOptions {
  * internal queue — it is safe to fire them without awaiting.  The kernel
  * link is never corrupted even under concurrent callers.
  */
+export interface WstpSessionOptions {
+    /** Interactive main-loop mode (In/Out numbering, $Line). */
+    interactive?: boolean;
+    /** Do not launch in the constructor; call activate() (non-blocking). Since 1.1.31. */
+    deferActivate?: boolean;
+}
+
 export class WstpSession {
     /**
      * Launch a new WolframKernel process and connect to it over WSTP.
@@ -124,7 +131,20 @@ export class WstpSession {
      *                    Defaults to the standard macOS install location.
      * @throws if the kernel cannot be launched or the link fails to activate.
      */
-    constructor(kernelPath?: string);
+    constructor(kernelPath?: string, options?: WstpSessionOptions);
+
+    /**
+     * Launch the kernel and connect, on a worker thread (only after
+     * `new WstpSession(path, { deferActivate: true })`). Since 1.1.31.
+     *
+     * The synchronous constructor blocks the JS thread in WSActivate until the
+     * kernel connects — forever if it never does (no free licence seat, licence
+     * server unreachable, product activation). activate() never blocks the JS
+     * thread; at `timeoutMs` (0 = no deadline) or on beginClose() it backs out
+     * and rejects. The rejection carries `timedOut` and `launchLinkName`; the
+     * forked kernel may still be running and should be reaped by the caller.
+     */
+    activate(timeoutMs?: number): Promise<{ pid: number }>;
 
     /**
      * Evaluate a Wolfram Language expression string and return the full result.
